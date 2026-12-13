@@ -1,6 +1,6 @@
 import { neighbor, getGridSize, getGridSizeForVersion, FACE_BASIS, directionBetween } from './cube-surface.js';
 import { orientArrow } from './arrow-orientation.js';
-import { traceExitRoute, surfaceCellKey, redirectorStateKey } from './routing.js';
+import { traceRoute, redirectorStateKey } from './routing.js';
 import { buildFeaturePuzzle } from './feature-generator.js';
 import { addFlippingRedirectors } from './flipping-generator.js';
 
@@ -555,9 +555,10 @@ function shuffled(values, random) {
 /** Removing a line only deletes blockers, so every legal play order is safe. */
 function certifySpecialPuzzle(puzzle) {
   const removed = new Set(), moves = [], records = [];
+  const edges = new Set(), markers = new Set();
   for (const arrow of puzzle.arrows) {
-    const choices = [routeInfo(puzzle, arrow, false)];
-    if (arrow.bidirectional) choices.push(routeInfo(puzzle, arrow, true));
+    const choices = [routeProof(puzzle, arrow, false)];
+    if (arrow.bidirectional) choices.push(routeProof(puzzle, arrow, true));
     if (choices.some(info => info.route.loop)) return null;
     records.push({ arrow, choices });
   }
@@ -566,19 +567,14 @@ function certifySpecialPuzzle(puzzle) {
     changed = false;
     for (const { arrow, choices } of records) {
       if (removed.has(arrow.id)) continue;
-      const choice = choices.findIndex(info => !info.selfBlocked && !info.route.loop
-        && [...info.dependencies].every(id => removed.has(id)));
-      if (choice < 0) continue;
-      removed.add(arrow.id); moves.push({ id: arrow.id, reverse: choice === 1 }); changed = true;
+      const choice = choices.find(info => !info.selfBlocked && [...info.dependencies].every(id => removed.has(id)));
+      if (!choice) continue;
+      removed.add(arrow.id); moves.push({ id: arrow.id, reverse: choice.reverse }); changed = true;
+      for (const transition of choice.route.transitions) edges.add(transition.edge);
+      for (const turn of choice.route.turns) markers.add(turn.id);
     }
   }
   if (removed.size !== puzzle.arrows.length) return null;
-  const edges = new Set(), markers = new Set();
-  for (const move of moves) {
-    const route = routeInfo(puzzle, indexPuzzle(puzzle).arrows.get(move.id), move.reverse).route;
-    for (const transition of route.transitions) edges.add(transition.edge);
-    for (const turn of route.turns) markers.add(turn.id);
-  }
   return { moves, removed, edges, markers };
 }
 
@@ -602,7 +598,7 @@ function generateSpecialPuzzle(size, seed, generatorVersion) {
     }
     const random = seededRandom(String(seed) + ':two-ends:' + attempt);
     const eligible = puzzle.arrows.filter(arrow => {
-      const info = routeInfo(puzzle, arrow, true);
+      const info = routeProof(puzzle, arrow, true);
       return !info.selfBlocked && !info.route.loop;
     });
     const doubles = new Set(shuffled(eligible, random).slice(0, Math.max(1, Math.round(puzzle.arrows.length * 0.24))).map(arrow => arrow.id));
@@ -612,7 +608,7 @@ function generateSpecialPuzzle(size, seed, generatorVersion) {
     const result = finishSpecialPuzzle(puzzle, certificate);
     if (certificate.edges.size && certificate.markers.size && doubles.size) {
       if (generatorVersion < 13) return result;
-      const flipping = addFlippingRedirectors(result, getArrowMove, seededRandom(`${seed}:flipping:${attempt}`));
+      const flipping = addFlippingRedirectors(result, routeProof, seededRandom(`${seed}:flipping:${attempt}`));
       if (flipping) return flipping;
     }
   }
@@ -662,16 +658,23 @@ export function canRemove(puzzle, id, removed = new Set(), reverse) {
     || Boolean(arrow.bidirectional && getArrowMove(puzzle, id, removed, true).canExit);
 }
 
-export function getRemovable(puzzle, removed = new Set()) {
-  const result = [];
+function* removableArrows(puzzle, removed) {
   for (const arrow of puzzle.arrows) {
     if (removed.has(arrow.id)) continue;
-    if (canRemove(puzzle, arrow.id, removed, false)) result.push(arrow);
+    if (canRemove(puzzle, arrow.id, removed, false)) yield arrow;
     else if (arrow.bidirectional && canRemove(puzzle, arrow.id, removed, true)) {
-      result.push({ ...orientArrow(arrow, getGridSize(puzzle), true), reverse: true });
+      yield { ...orientArrow(arrow, getGridSize(puzzle), true), reverse: true };
     }
   }
-  return result;
+}
+
+/** A hint needs only the first legal endpoint, in the same order as getRemovable. */
+export function getFirstRemovable(puzzle, removed = new Set()) {
+  return removableArrows(puzzle, removed).next().value ?? null;
+}
+
+export function getRemovable(puzzle, removed = new Set()) {
+  return Array.from(removableArrows(puzzle, removed));
 }
 
 /** Cached routes and swept self-occupancy for both endpoints of a line. */
@@ -680,23 +683,46 @@ function routeInfo(puzzle, arrow, reverse) {
   const state = redirectorStateKey(puzzle);
   if (index.redirectorState !== state) { index.routes.clear(); index.redirectorState = state; }
   if (index.routes.has(key)) return index.routes.get(key);
-  const size = getGridSize(puzzle), moving = orientArrow(arrow, size, reverse);
-  const route = traceExitRoute(puzzle, arrow, reverse), length = moving.cells.length - 1;
-  const trail = new Map(moving.cells.map((cell, i) => [surfaceCellKey({ ...cell, face: cell.face ?? moving.face }, size), i - length]));
-  const obstacles = [], dependencies = new Set();
-  let selfBlocked = false;
-  for (const node of route.nodes.slice(1)) {
-    const cell = surfaceCellKey(node, size), lastVisit = trail.get(cell);
-    if (lastVisit !== undefined && node.step - lastVisit <= length) {
-      obstacles.push({ id: arrow.id, node }); selfBlocked = true; break;
-    }
-    trail.set(cell, node.step);
-    const owner = index.cells.get(cell);
-    if (owner !== undefined && owner !== arrow.id) { obstacles.push({ id: owner, node }); dependencies.add(owner); }
-  }
-  const result = { arrow: moving, route, obstacles, dependencies, selfBlocked };
+  const result = inspectRoute(puzzle, arrow, reverse, true);
   index.routes.set(key, result);
   return result;
+}
+
+function routeProof(puzzle, arrow, reverse) {
+  return inspectRoute(puzzle, arrow, reverse, false);
+}
+
+/** Proof and gameplay share the same swept collision check. Only the latter
+ * needs the moving geometry and precise obstacle nodes for animation. */
+function inspectRoute(puzzle, arrow, reverse, includeNodes) {
+  const index = indexPuzzle(puzzle);
+  const size = getGridSize(puzzle), moving = orientArrow(arrow, size, reverse);
+  const length = moving.cells.length - 1;
+  const trail = new Map();
+  for (let i = 0; i <= length; i++) {
+    const cell = moving.cells[i];
+    trail.set(cellKey(cell.face ?? moving.face, cell.x, cell.y, size), i - length);
+  }
+  const obstacles = [], dependencies = new Set();
+  let selfBlocked = false;
+  function onStep(cell, step, node) {
+    if (selfBlocked) return;
+    const lastVisit = trail.get(cell);
+    if (lastVisit !== undefined && step - lastVisit <= length) {
+      if (includeNodes) obstacles.push({ id: arrow.id, node });
+      selfBlocked = true;
+      return;
+    }
+    trail.set(cell, step);
+    const owner = index.cells.get(cell);
+    if (owner !== undefined && owner !== arrow.id) {
+      if (includeNodes) obstacles.push({ id: owner, node });
+      dependencies.add(owner);
+    }
+  }
+  const route = traceRoute(puzzle, moving, { onStep, includeNodes });
+  return includeNodes ? { arrow: moving, route, obstacles, dependencies, selfBlocked }
+    : { reverse, route, dependencies, selfBlocked };
 }
 
 /** A direction-specific move, shared by certification, hints, and animation. */

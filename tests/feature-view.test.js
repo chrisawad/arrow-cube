@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
 import { CubeView, surfaceTrack, sampleSurfaceTrack } from '../src/cube-view.js';
+import { getArrowMove } from '../src/engine.js';
 import { traceExitRoute, cubeEdges } from '../src/routing.js';
 import { yellowEdgeGeometries, YELLOW_EDGE_EXTENT } from '../src/yellow-edges.js';
 import { cellToWorld, FACE_BASIS } from '../src/cube-surface.js';
@@ -31,6 +32,35 @@ function fixture(puzzle = chain) {
 }
 
 const close = (actual, expected) => assert(Math.abs(actual - expected) < 1e-6, `${actual} != ${expected}`);
+
+test('hints redraw only the old and new faces, once each, including wrapped lines', () => {
+  const wrapped = { ...source, id: 1, face: 1, cells: [{ face: 0, x: 3, y: 0 },
+    { face: 1, x: 0, y: 0 }, { face: 1, x: 1, y: 0 }] };
+  const { view } = fixture({ ...chain, arrows: [source, wrapped] });
+  const versions = () => view.faces.map(face => face.texture.version);
+  const initial = versions();
+  const changes = () => versions().map((version, i) => version - initial[i]);
+  view.clearHighlight();
+  assert.deepEqual(changes(), [0, 0, 0, 0, 0, 0]);
+  view.highlight(0);
+  view.highlight(0);
+  assert.deepEqual(changes(), [1, 0, 0, 0, 0, 0]);
+  view.highlight(1);
+  assert.deepEqual(changes(), [2, 1, 0, 0, 0, 0]);
+  view.clearHighlight();
+  assert.deepEqual(changes(), [3, 2, 0, 0, 0, 0]);
+});
+
+test('changing only material colors leaves all six canvas textures intact', () => {
+  const { view } = fixture();
+  const versions = () => view.faces.map(face => face.texture.version);
+  const before = versions();
+  view.setTheme({ ...DEFAULT_THEME, background: '#abcdef', edge: '#000000', ghost: '#eeddcc' });
+  assert.deepEqual(versions(), before);
+  assert.equal(view.faces[0].ghostMaterial.uniforms.ghostInk.value.getHexString(), 'eeddcc');
+  view.setTheme({ ...DEFAULT_THEME, ink: '#101010' });
+  assert.deepEqual(versions(), before.map(version => version + 1));
+});
 
 test('yellow bands and rounded caps never protrude beyond the arrow planes in face-on views', () => {
   // Exercise isolated caps, joined corners, and three-way junctions on all
@@ -143,18 +173,29 @@ test('the movement track turns on both blue markers and follows both physical cr
 test('routed departure remains solid through transitions, bends its head on the surface, then exits', async () => {
   const { view, strokes } = fixture(), done = view.removeArrow(0), animation = view.animations.get(0);
   animation.start = 1000;
+  const { geometry } = animation.mesh;
+  const { position } = geometry.attributes;
+  let disposals = 0;
+  geometry.addEventListener('dispose', () => disposals++);
   assert.equal(animation.route.turns.length, 2);
   for (const distance of [1.35, 1.5, 3.2, 5.45, 7.2, animation.route.distance + 0.5]) {
     view.frame(1000 + Math.sqrt(distance / animation.travel) * animation.duration);
     assert.equal(animation.material.uniforms.opacity.value, 1, 'on-cube portions cannot fade away');
-    const positions = animation.mesh.geometry.attributes.position.array;
+    assert.equal(animation.mesh.geometry, geometry);
+    assert.equal(geometry.attributes.position, position);
+    assert.equal(disposals, 0);
+    const { count } = geometry.drawRange;
+    assert(count > 0 && count <= position.count);
+    const positions = position.array.subarray(0, count * 3);
     assert([...positions].every(Number.isFinite));
     for (let i = 0; i < positions.length; i += 3) {
+      assert(geometry.boundingSphere.containsPoint(new THREE.Vector3().fromArray(positions, i)));
       assert(Math.max(Math.abs(positions[i]), Math.abs(positions[i + 1]), Math.abs(positions[i + 2])) >= 1.02399, 'ribbon or arrowhead cut through the cube interior');
     }
   }
   view.frame(1000 + animation.duration);
   assert.equal(await done, true); assert(view.removed.has(0));
+  assert.equal(disposals, 1);
   assert.equal(view.featureEdges.children.length, 2);
   view.drawFaces(); assert(strokes.includes('#74ccef'), 'fixed redirectors remain after a line leaves');
 });
@@ -163,7 +204,10 @@ test('a chained collision reaches contact, ticks once, and rolls back red along 
   const blocker = { id: 1, face: 5, direction: right, cells: [1, 2, 3].map(x => ({ face: 5, x, y: 3 })) };
   const puzzle = { ...chain, arrows: [source, blocker] }, { view } = fixture(puzzle);
   let impacts = 0;
-  const done = view.bumpArrow(0, { onImpact() { impacts++; } }), animation = view.animations.get(0);
+  const move = getArrowMove(puzzle, 0);
+  const done = view.bumpArrow(0, { move, onImpact() { impacts++; } }), animation = view.animations.get(0);
+  assert.equal(animation.route, move.route);
+  const { geometry } = animation.mesh;
   animation.start = 1000;
   assert(animation.distance > 7, 'collision must occur after both redirects and edge crossings');
   const collision = findArrowCollision(puzzle, source);
@@ -174,6 +218,7 @@ test('a chained collision reaches contact, ticks once, and rolls back red along 
   assert.equal(impacts, 1); assert.equal(animation.material.color.getHexString(), 'e16457');
   view.frame(1000 + animation.timings.outbound + animation.timings.hold + animation.timings.rollback / 2);
   assert(animation.lastDistance > 0 && animation.lastDistance < collision.distance);
+  assert.equal(animation.mesh.geometry, geometry);
   view.frame(1000 + animation.timings.outbound + animation.timings.hold + animation.timings.rollback);
   assert.equal(await done, true); assert.equal(impacts, 1);
   assert(view.blocked.has(0)); assert.equal(view.removed.size, 0);
@@ -196,7 +241,10 @@ test('the two clickable halves keep their endpoint choices across face boundarie
 
 test('reverse departures lead with the green head and preserve both-end gradient data', async () => {
   const arrow = { ...source, bidirectional: true }, { view } = fixture({ size: 4, gridSize: 4, generatorVersion: 11, arrows: [arrow] });
-  const done = view.removeArrow(0, { reverse: true }), animation = view.animations.get(0);
+  const move = getArrowMove(view.puzzle, 0, view.removed, true);
+  const done = view.removeArrow(0, { move }), animation = view.animations.get(0);
+  assert.equal(animation.arrow, move.arrow);
+  assert.equal(animation.route, move.route);
   assert.deepEqual(animation.arrow.cells.at(-1), source.cells[0]);
   assert.deepEqual(animation.arrow.direction, { x: -1, y: 0 });
   assert.equal(animation.material.uniforms.headInk.value.getHexString(), '37b487');

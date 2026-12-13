@@ -1,8 +1,7 @@
 import { getGridSizeForVersion, neighbor } from './cube-surface.js';
-import { cubeEdges, edgeKey, surfaceCellKey } from './routing.js';
+import { cubeEdges, directionIndex, edgeKey, surfaceCellKey } from './routing.js';
 
 const DIRECTIONS = [{ x: -1, y: 0 }, { x: 1, y: 0 }, { x: 0, y: -1 }, { x: 0, y: 1 }];
-const directionIndex = direction => direction.x < 0 ? 0 : direction.x > 0 ? 1 : direction.y < 0 ? 2 : 3;
 function shuffle(values, random) {
   const result = [...values];
   for (let i = result.length - 1; i > 0; i--) {

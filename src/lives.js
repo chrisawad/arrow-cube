@@ -1,5 +1,5 @@
 export const MAX_HEARTS = 5;
-export const MAX_RESETS = 6;
+export const MAX_RESETS = 8;
 export const RESET_RECOVERY_MS = 3 * 60 * 60 * 1000;
 
 /** Recover from wall-clock deadlines, including time spent with the app closed. */
@@ -19,10 +19,10 @@ export function recoverResets(value, now = Date.now()) {
 
 /** Preserve old life balances and deadlines when upgrading to reset tokens. */
 export function restoreResets(progress, now = Date.now()) {
-  // Previous full banks had three or four tokens and no recovery deadline.
+  // Previous full banks had three, four, or six tokens and no recovery deadline.
   // Depleted banks keep their count and partially completed recovery interval.
   const bank = progress?.resets;
-  if (bank?.nextAt === null && (bank.count === 3 || bank.count === 4)) {
+  if (bank?.nextAt === null && [3, 4, 6].includes(bank.count)) {
     return recoverResets({ count: MAX_RESETS }, now);
   }
   if (bank !== undefined) return recoverResets(bank, now);

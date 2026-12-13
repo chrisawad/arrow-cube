@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { GENERATOR_VERSION, generatePuzzle, canRemove, getRemovable, getBlockingArrow, getArrowMove, seededRandom } from '../src/engine.js';
+import { GENERATOR_VERSION, generatePuzzle, canRemove, getFirstRemovable, getRemovable, getBlockingArrow, getArrowMove, seededRandom } from '../src/engine.js';
 import { applyRedirectorFlips } from '../src/routing.js';
 import { FACE_BASIS, getGridSize, neighbor, directionBetween, cellToWorld, seamPoint } from '../src/cube-surface.js';
 
@@ -75,6 +75,16 @@ test('version 12 saved boards retain their exact features, arrows, and solution 
   }
 });
 
+test('version 13 keeps seeded puzzles and certified moves identical across routing changes', () => {
+  for (const [size, seed, hash] of [
+    [2, 0, '54f5da2d2ed8d46ef9bb63e3789e66c635f494af7b05e3b1110612ba7d889581'],
+    [8, 17, '8967b230a27c55300856dc8f54540b9f4b808dfc1868d5ea01c18a32200e8484'],
+    [12, 'web', 'd70a1ba154486fc50e6a14493a3a1fbdd19f0958c722c63a7afd817334dce602'],
+  ]) {
+    assert.equal(createHash('sha256').update(JSON.stringify(generatePuzzle(size, seed, 13))).digest('hex'), hash);
+  }
+});
+
 test('all generated geometry and certified solutions are valid across levels and seeds', () => {
   let minimumCoverage = 1;
   for (const size of [2, 3, 4, 5, 7, 10, 16, 24, 32, 40, 64]) {
@@ -95,10 +105,12 @@ test('arbitrary legal play orders never produce a deadlock', () => {
     while (removed.size < puzzle.arrows.length) {
       const legal = getRemovable(puzzle, removed);
       assert(legal.length > 0, `deadlock after ${removed.size} moves`);
+      assert.deepEqual(getFirstRemovable(puzzle, removed), legal[0]);
       const choice = legal[Math.floor(random() * legal.length)];
       applyRedirectorFlips(puzzle, getArrowMove(puzzle, choice.id, removed, Boolean(choice.reverse)).route);
       removed.add(choice.id);
     }
+    assert.equal(getFirstRemovable(puzzle, removed), null);
   }
 });
 

@@ -27,7 +27,7 @@ class Element extends EventTarget {
 }
 
 function fixture(t, { hash = '', agent = '', referrer = '', immediate = true, secure = true, standalone = false,
-  embedded = false, browser = {}, production = false } = {}) {
+  embedded = false, browser = {}, production = false, initialBoardReady } = {}) {
   const nodes = new Map();
   const get = id => {
     if (!nodes.has(id)) nodes.set(id, new Element());
@@ -43,7 +43,7 @@ function fixture(t, { hash = '', agent = '', referrer = '', immediate = true, se
     readyState: immediate ? 'complete' : 'loading', visibilityState: 'visible', referrer,
     getElementById: get, querySelectorAll: () => [],
     querySelector: selector => selector.startsWith('link') ? { href: manifestURL }
-      : ['install-dialog', 'settings-dialog'].map(get).find(dialog => dialog.open),
+      : ['install-dialog', 'settings-dialog', 'loss-dialog'].map(get).find(dialog => dialog.open),
   });
   for (const [name, value] of Object.entries({ document, window, navigator: { userAgent: agent, ...browser } })) {
     const previous = Object.getOwnPropertyDescriptor(globalThis, name);
@@ -55,7 +55,7 @@ function fixture(t, { hash = '', agent = '', referrer = '', immediate = true, se
   const dialog = get('install-dialog');
   const confirm = get('install-confirm');
   entry.parent = get('settings-dialog');
-  const cleanup = setupInstall(entry, { production });
+  const cleanup = setupInstall(entry, { production, initialBoardReady });
   t.after(cleanup);
   return { get, window, document, entry, dialog, confirm, display, cleanup };
 }
@@ -272,3 +272,16 @@ test('registers the existing worker once in secure production without waiting fo
   await wait(0);
   assert.deepEqual(registrations, ['./sw.js']);
 });
+
+for (const lost of [true, false]) {
+  test(`the install offer waits for a restored board (lost = ${lost})`, async t => {
+    const { promise, resolve } = Promise.withResolvers();
+    const { dialog, get } = fixture(t, { initialBoardReady: promise });
+    await wait(0);
+    assert.equal(dialog.open, false);
+    get('loss-dialog').open = lost;
+    resolve();
+    await wait(0);
+    assert.equal(dialog.open, !lost);
+  });
+}

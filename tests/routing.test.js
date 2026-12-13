@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { traceExitRoute, cubeEdges, surfaceCellKey, applyRedirectorFlips } from '../src/routing.js';
 import { neighbor, directionBetween } from '../src/cube-surface.js';
-import { generatePuzzle, canRemove, getArrowMove, getBlockingArrow, getRemovable } from '../src/engine.js';
+import { generatePuzzle, canRemove, getArrowMove, getBlockingArrow, getFirstRemovable, getRemovable } from '../src/engine.js';
 
 const right = { x: 1, y: 0 }, down = { x: 0, y: 1 };
 const source = { id: 0, face: 0, direction: right,
@@ -54,8 +54,10 @@ test('two-ended moves and hints choose the available end instead of the blocked 
   assert(canRemove(puzzle, 0, new Set(), true));
   assert(canRemove(puzzle, 0));
   const hint = getRemovable(puzzle).find(arrow => arrow.id === 0);
+  assert.deepEqual(getFirstRemovable(puzzle), hint);
   assert.equal(hint.reverse, true);
   assert.deepEqual(hint.direction, { x: -1, y: 0 });
+  assert.equal(getFirstRemovable(puzzle, new Set([1])), puzzle.arrows[0]);
 });
 
 test('closed routing loops terminate detection and cannot remove a line', () => {
@@ -64,6 +66,7 @@ test('closed routing loops terminate detection and cannot remove a line', () => 
   assert.equal(route.loop, true);
   assert.equal(route.nodes.length, 17);
   assert(!canRemove(puzzle, 0));
+  assert.equal(getFirstRemovable(puzzle), null);
 });
 
 test('feature boards contain every mechanic, usable reverse ends, and valid certified routes', () => {

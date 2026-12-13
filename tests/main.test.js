@@ -2,8 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
-import { generatePuzzle, canRemove, getRemovable, getArrowMove, GENERATOR_VERSION } from '../src/engine.js';
-import { applyRedirectorFlips, flippedRedirectorIds, restoreRedirectors } from '../src/routing.js';
+import { generatePuzzle, canRemove, getRemovable, GENERATOR_VERSION } from '../src/engine.js';
+import { GameSession } from '../src/game-session.js';
+import { STORAGE_KEY } from '../src/storage.js';
 import * as lifeRules from '../src/lives.js';
 import { normalizeTheme, DEFAULT_THEME } from '../src/theme.js';
 import { setupThemeControls } from '../src/theme-controls.js';
@@ -39,7 +40,12 @@ class Element {
     for (const fn of this.listeners.get(type) || []) fn(event);
     return event;
   }
-  click() { return this.emit('click'); }
+  get commandForElement() { return this.targetDialog; }
+  click() {
+    const event = this.emit('click');
+    if (!event.defaultPrevented) this.commandForElement?.showModal();
+    return event;
+  }
   setAttribute(key, value) { this.attributes.set(key, value); }
   removeAttribute(key) { this.attributes.delete(key); }
   getAttribute(key) { return this.attributes.get(key) ?? null; }
@@ -52,10 +58,13 @@ class Element {
   setPointerCapture(id) { this.capturedPointer = id; }
 }
 
-function boot(saved = null, { search = '', puzzleFactory = generatePuzzle, now = 1800000000000, popover = false } = {}) {
+function boot(saved = null, { search = '', puzzleFactory = generatePuzzle, now = 1800000000000, popover = false, deferLoad = false } = {}) {
   const markup = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
   const ids = [...source.matchAll(/\$\('([^']+)'\)/g), ...markup.matchAll(/id="([^"]+)"/g)].map(match => match[1]);
   const elements = new Map(ids.map(id => [id, new Element()]));
+  for (const [, id, target] of markup.matchAll(/<button id="([^"]+)"[^>]*commandfor="([^"]+)" command="show-modal"/g)) {
+    elements.get(id).targetDialog = elements.get(target);
+  }
   if (popover) Object.assign(elements.get('theme-dialog'), {
     showPopover() { this.visible = true; }, hidePopover() { this.visible = false; },
   });
@@ -100,8 +109,16 @@ function boot(saved = null, { search = '', puzzleFactory = generatePuzzle, now =
     animate(id, type, onImpact = () => {}, reverse = false) {
       return new Promise(resolve => this.animations.push({ id, type, resolve, onImpact, reverse }));
     }
-    bumpArrow(id, { onImpact, reverse }) { return this.animate(id, 'bump', onImpact, reverse); }
-    removeArrow(id, { reverse } = {}) { return this.animate(id, 'remove', undefined, reverse); }
+    bumpArrow(id, { onImpact, reverse, move }) {
+      assert.equal(move.canExit, false);
+      assert.equal(move.arrow.id, id);
+      return this.animate(id, 'bump', onImpact, reverse);
+    }
+    removeArrow(id, { reverse, move }) {
+      assert.equal(move.canExit, true);
+      assert.equal(move.arrow.id, id);
+      return this.animate(id, 'remove', undefined, reverse);
+    }
   }
   class Audio {
     constructor(enabled, options) { sounds.enabled = enabled; sounds.voiceURL = options.winVoiceURL; sounds.voiceEnabled = options.winVoiceEnabled; }
@@ -114,27 +131,43 @@ function boot(saved = null, { search = '', puzzleFactory = generatePuzzle, now =
     stopWin() { sounds.stopped++; }
   }
   let nextSeed = 8137;
-  const intervals = [];
+  const intervals = [], requests = [];
+  const store = {
+    changed: false,
+    load: () => saved,
+    hasChanged: () => store.changed,
+    async save(progress) {
+      if (store.changed) return 'conflict';
+      saves.push(structuredClone(progress));
+      return 'saved';
+    },
+  };
+  const loader = {
+    load({ size, seed, generatorVersion }, ready, fail) {
+      const finish = () => ready(puzzleFactory(size, seed, generatorVersion));
+      if (deferLoad) requests.push({ finish, fail });
+      else finish();
+    },
+  };
   class Clock extends Date { static now() { return now; } }
   vm.runInNewContext(source, {
-    document, window, URL, URLSearchParams, generatePuzzle: puzzleFactory, canRemove, getRemovable, getArrowMove, GENERATOR_VERSION,
-    applyRedirectorFlips, flippedRedirectorIds, restoreRedirectors,
+    document, window, HTMLButtonElement: Element, URL, URLSearchParams, getRemovable, GENERATOR_VERSION,
+    GameSession, STORAGE_KEY, createProgressStore: () => store, createPuzzleLoader: () => loader,
     ...lifeRules, normalizeTheme, setupThemeControls, Date: Clock,
     createWinCelebration: () => celebration, setupViewport: () => {},
     createColorWheel: (_element, options) => {
       const wheel = { options, setHsv(hsv) { this.hsv = { ...hsv }; } }; wheels.push(wheel); return wheel;
     },
-    CubeView: View, GameAudio: Audio, winVoiceURL: '/assets/you-win-boy-test.wav', loadProgress: () => saved,
-    saveProgress: progress => { saves.push(structuredClone(progress)); return true; },
+    CubeView: View, GameAudio: Audio, winVoiceURL: '/assets/you-win-boy-test.wav',
     setupInstall: () => {}, matchMedia: () => ({ matches: false }),
     crypto: { getRandomValues: array => { array[0] = nextSeed++; return array; } },
     setTimeout: () => 1, clearTimeout: () => {}, setInterval: callback => intervals.push(callback), console,
   }, { filename: 'main.js' });
   assert.equal(views.length, 1);
   const view = views[0];
-  assert.equal(view.calls.length, 1, 'startup must initialize the board');
+  assert.equal(view.calls.length, deferLoad ? 0 : 1);
   return {
-    view, saves, sounds, celebration, views, presets, hearts, resetIcons, wheels, get: id => elements.get(id), search: () => window.location.search,
+    view, saves, store, requests, window, sounds, celebration, views, presets, hearts, resetIcons, wheels, get: id => elements.get(id), search: () => window.location.search,
     state: () => JSON.parse(JSON.stringify(window.__arrowCube.getState())), pagehide: () => window.emit('pagehide'),
     advance(milliseconds) { now += milliseconds; for (const callback of intervals) callback(); },
     visibility(state) { document.visibilityState = state; document.emit('visibilitychange'); },
@@ -152,7 +185,7 @@ const saveFor = (size = 3, seed = 17, extra = {}) => ({ size, seed, generatorVer
   removed: [], blocked: [], moves: 0, sound: true, bestSize: size, ...extra });
 const blockedId = h => h.view.puzzle.arrows.find(arrow => !canRemove(h.view.puzzle, arrow.id, new Set())).id;
 
-test('custom and preset board changes render immediately through 6 → 8 → 12 → 3 and odd custom sizes', () => {
+test('custom and preset changes render each requested board through 6 → 8 → 12 → 3 and odd custom sizes', () => {
   const h = boot();
   for (const size of [6, 8, 12, 3, 7, 11]) {
     h.get('choose-size').click();
@@ -162,7 +195,7 @@ test('custom and preset board changes render immediately through 6 → 8 → 12 
     const oldCalls = h.view.calls.length;
     const event = h.get('difficulty-form').emit('submit');
     assert.equal(event.defaultPrevented, true);
-    assert.equal(h.view.calls.length, oldCalls + 1, 'setPuzzle runs synchronously on submit');
+    assert.equal(h.view.calls.length, oldCalls + 1, 'setPuzzle runs once when the new puzzle is ready');
     assert.equal(h.view.puzzle.size, size);
     assert.equal(h.state().size, size);
     assert.equal(h.state().gridSize, h.view.puzzle.gridSize);
@@ -254,6 +287,67 @@ test('changing size before impact ignores stale crash callbacks and keeps the ne
   assert.deepEqual(h.saves.at(-1).blocked, []);
   newAnimation.resolve(true); await newPlay;
   assert.equal(h.state().busy, false);
+});
+
+test('only the latest worker response installs a board or saves progress', async () => {
+  const h = boot(null, { puzzleFactory: lifePuzzle, deferLoad: true });
+  assert.equal(h.get('cube-stage').getAttribute('aria-busy'), 'true');
+  h.get('sound').click();
+  assert.equal(h.saves.length, 0);
+  h.requests[0].finish();
+  assert.equal(h.saves.at(-1).sound, false);
+  h.submit(64);
+  h.submit(8);
+  h.get('hint').click();
+  await h.view.options.onSelect(0);
+  assert.equal(h.view.animations.length, 0);
+  assert.equal(h.saves.length, 1, 'the previous puzzle stays saved while loading');
+  h.requests[2].finish();
+  h.requests[1].finish();
+  assert.equal(h.state().size, 8);
+  assert.equal(h.state().busy, false);
+  assert.equal(h.get('loading').hidden, true);
+  assert.deepEqual(h.saves.map(save => save.size), [5, 8]);
+});
+
+test('a restart reuses the loaded board and resets progress without another worker', () => {
+  const h = boot(saveFor(5, 17, { crashes: 5, removed: [0] }), { puzzleFactory: lifePuzzle, deferLoad: true });
+  h.requests[0].finish();
+  h.get('loss-restart').click();
+  assert.equal(h.requests.length, 1);
+  assert.equal(h.state().crashes, 0);
+  assert.deepEqual(h.state().removed, []);
+  assert.equal(h.state().seed, 17);
+});
+
+test('pagehide never writes and a stale hidden board offers the latest save on resume', () => {
+  const h = boot(null, { puzzleFactory: lifePuzzle });
+  h.pagehide();
+  assert.equal(h.saves.length, 1);
+  h.visibility('hidden');
+  h.store.changed = true;
+  h.window.emit('storage', { key: STORAGE_KEY });
+  assert.equal(h.get('progress-dialog').open, false);
+  h.visibility('visible');
+  assert.equal(h.get('progress-dialog').open, true);
+  assert.equal(h.get('progress-dialog').emit('cancel').defaultPrevented, true);
+  h.get('progress-dialog').emit('click', { clientX: -1, clientY: -1 });
+  assert.equal(h.get('progress-dialog').open, true);
+  h.get('progress-dialog').close();
+  h.get('sound').click();
+  h.window.emit('pageshow');
+  assert.equal(h.get('progress-dialog').open, false);
+  assert.equal(h.saves.length, 1);
+  assert.match(h.get('save-status').lastChild.textContent, /without saving/);
+});
+
+test('a stale write detected before the storage event also offers recovery', async () => {
+  const h = boot(null, { puzzleFactory: lifePuzzle });
+  h.store.changed = true;
+  h.get('sound').click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.get('progress-dialog').open, true);
+  assert.equal(h.saves.length, 1);
 });
 
 test('changing size during removal immediately replaces the board without an old win or state update', async () => {
@@ -410,7 +504,7 @@ test('each crash costs a heart; the fifth opens loss only after rollback and per
     assert.equal(h.hearts.filter(icon => !icon.classes.has('empty')).length, 5 - attempt);
     assert.equal(h.state().lost, false);
     assert.equal(h.get('loss-dialog').open, false);
-    assert.equal(h.state().resets.count, 6);
+    assert.equal(h.state().resets.count, 8);
   }
   const playing = h.view.options.onSelect(0), animation = h.view.animations.at(-1);
   animation.onImpact(); animation.onImpact();
@@ -427,7 +521,7 @@ test('each crash costs a heart; the fifth opens loss only after rollback and per
   assert.equal(h.get('loss-dialog').open, true);
   assert.equal(h.sounds.blocked, 5, 'each physical crash counts only once');
   assert.equal(h.state().moves, 0);
-  assert.equal(h.state().resets.count, 6, 'never spend a reset automatically');
+  assert.equal(h.state().resets.count, 8, 'never spend a reset automatically');
 });
 
 test('continuing spends exactly one reset and keeps board progress, while another loss needs an explicit choice', async () => {
@@ -439,7 +533,7 @@ test('continuing spends exactly one reset and keeps board progress, while anothe
   h.get('use-reset').click(); h.get('use-reset').click();
   const continued = h.state();
   assert.equal(continued.crashes, 0);
-  assert.equal(continued.resets.count, 5);
+  assert.equal(continued.resets.count, 7);
   assert(h.hearts.every(icon => !icon.classes.has('empty')));
   assert.equal(h.resetIcons.filter(icon => icon.classes.has('empty')).length, 2, 'one spent icon in both HUD and dialog');
   assert.equal(continued.resets.nextAt, 1800000000000 + lifeRules.RESET_RECOVERY_MS);
@@ -454,10 +548,10 @@ test('continuing spends exactly one reset and keeps board progress, while anothe
   for (let i = 0; i < 4; i++) { await crash(h); assert.equal(h.state().lost, false); }
   await crash(h);
   assert.equal(h.state().lost, true);
-  assert.equal(h.state().resets.count, 5);
+  assert.equal(h.state().resets.count, 7);
   h.advance(60 * 60 * 1000);
   h.get('use-reset').click();
-  assert.deepEqual(h.state().resets, { count: 4, nextAt: continued.resets.nextAt });
+  assert.deepEqual(h.state().resets, { count: 6, nextAt: continued.resets.nextAt });
 });
 
 test('with no resets, only a free same-puzzle restart resumes play and cannot refill the reset bank', async () => {
@@ -506,7 +600,7 @@ test('recovery catches up after hidden or closed time, unlocks continue, and nev
   assert.equal(h.state().resets.count, 3);
   assert.equal(h.saves.at(-1).resets.count, 3);
   const reopened = boot(saved, { puzzleFactory: lifePuzzle, now: now + 20 * interval });
-  assert.deepEqual(reopened.state().resets, { count: 6, nextAt: null });
+  assert.deepEqual(reopened.state().resets, { count: 8, nextAt: null });
   assert.equal(reopened.state().lost, true);
 });
 
@@ -565,7 +659,7 @@ test('a partial heart refill needs confirmation, consumes one reset, and preserv
   assert.equal(h.get('loss-dialog').open, true);
   assert.equal(h.get('use-reset').disabled, true, 'full hearts cannot waste a reset');
   h.get('use-reset').click();
-  assert.equal(h.state().resets.count, 6);
+  assert.equal(h.state().resets.count, 8);
   h.get('loss-close').click();
   assert.equal(h.get('loss-dialog').open, false);
   const releasing = h.view.options.onSelect(2);
@@ -576,10 +670,10 @@ test('a partial heart refill needs confirmation, consumes one reset, and preserv
   assert.equal(h.get('use-reset').disabled, false);
   assert.notEqual(h.get('loss-restart').hidden, true);
   assert.equal(h.get('loss-dialog').emit('cancel').defaultPrevented, false);
-  assert.equal(h.state().resets.count, 6, 'opening the refill prompt cannot spend');
+  assert.equal(h.state().resets.count, 8, 'opening the refill prompt cannot spend');
   h.get('use-reset').click();
   assert.equal(h.state().hearts, 5);
-  assert.equal(h.state().resets.count, 5);
+  assert.equal(h.state().resets.count, 7);
   assert.deepEqual(h.state().removed, before.removed);
   assert.deepEqual(h.state().redirectors, before.redirectors);
   assert.equal(h.state().seed, before.seed);
@@ -621,8 +715,8 @@ test('settings contains working sound, animation, and difficulty controls withou
 test('only the next empty reset icon fills; the tooltip and refill clock track the same deadline', () => {
   const now = 1800000000000, interval = lifeRules.RESET_RECOVERY_MS;
   const h = boot(saveFor(5, 41, { resets: { count: 1, nextAt: now + interval / 2 } }), { now });
-  assert.equal(h.resetIcons.length, 12, 'the HUD and dialog each show six slots');
-  assert.deepEqual(h.resetIcons.map((icon, index) => icon.classes.has('recharging') ? index : -1).filter(i => i >= 0), [1, 7]);
+  assert.equal(h.resetIcons.length, 16, 'the HUD and dialog each show eight slots');
+  assert.deepEqual(h.resetIcons.map((icon, index) => icon.classes.has('recharging') ? index : -1).filter(i => i >= 0), [1, 9]);
   assert.equal(h.resetIcons[1].style['--reset-unfilled'], '50.00%');
   assert.equal(h.get('reset-recharge-progress').value, 50);
   assert.equal(h.get('reset-recharge-progress').hidden, false);
@@ -636,8 +730,8 @@ test('only the next empty reset icon fills; the tooltip and refill clock track t
   assert.equal(h.resetIcons[1].classes.has('recharging'), false);
   assert.equal(h.resetIcons[2].classes.has('recharging'), true);
   assert.equal(h.resetIcons[2].style['--reset-unfilled'], '100.00%');
-  h.advance(4 * interval);
-  assert.equal(h.state().resets.count, 6);
+  h.advance(6 * interval);
+  assert.equal(h.state().resets.count, 8);
   assert(h.resetIcons.every(icon => !icon.classes.has('empty') && !icon.classes.has('recharging')));
   assert.equal(h.get('reset-recharge-progress').hidden, true);
   assert.equal(h.get('reset-tokens').title, 'All resets ready');

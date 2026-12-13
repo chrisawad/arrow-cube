@@ -90,14 +90,19 @@ function obstaclePieces(blocker, headFace, puzzle, shape) {
   return pieces;
 }
 
-export function findArrowCollision(puzzle, arrow, removed = new Set(), reverse = false) {
+export function usesExitRoute(puzzle, arrow) {
+  return Boolean(puzzle.generatorVersion >= 11 || puzzle.wrapEdges?.length || puzzle.redirectors?.length || arrow.bidirectional);
+}
+
+export function findArrowCollision(puzzle, arrow, removed = new Set(), reverse = false, { move, arrowById } = {}) {
   const shape = arrowShape(puzzle);
-  if (puzzle.generatorVersion >= 11 || puzzle.wrapEdges?.length || puzzle.redirectors?.length || arrow.bidirectional || reverse) {
-    const move = getArrowMove(puzzle, arrow.id, removed, reverse);
+  const lookup = id => arrowById?.get(id) ?? puzzle.arrows.find(candidate => candidate.id === id);
+  if (usesExitRoute(puzzle, arrow) || reverse) {
+    move ??= getArrowMove(puzzle, arrow.id, removed, reverse);
     if (!move || move.canExit) return null;
     const node = move.blockerNode ?? move.route.nodes.at(-1);
     if (move.blockerId === arrow.id) return { blockerId: arrow.id, distance: Math.max(0, node.step - shape.tip - shape.radius) };
-    const blocker = puzzle.arrows.find(candidate => candidate.id === move.blockerId), direction = node.incoming;
+    const blocker = lookup(move.blockerId), direction = node.incoming;
     const start = { x: node.x - direction.x, y: node.y - direction.y };
     const moving = arrowHead(start, direction, shape);
     const pieces = obstaclePieces(blocker, node.face, puzzle, shape);
@@ -106,9 +111,9 @@ export function findArrowCollision(puzzle, arrow, removed = new Set(), reverse =
     if (!Number.isFinite(contact)) contact = 1 - shape.tip - shape.radius;
     return { blockerId: move.blockerId, distance: Math.max(0, node.step - 1 + Math.min(1, contact)) };
   }
-  const blockerId = getBlockingArrow(puzzle, arrow.id, removed);
+  const blockerId = move ? move.blockerId : getBlockingArrow(puzzle, arrow.id, removed);
   if (blockerId === null) return null;
-  const blocker = puzzle.arrows.find(candidate => candidate.id === blockerId);
+  const blocker = lookup(blockerId);
   const headFace = arrow.cells.at(-1).face ?? arrow.face;
   const pieces = obstaclePieces(blocker, headFace, puzzle, shape);
   const head = arrow.cells.at(-1), direction = arrow.direction;

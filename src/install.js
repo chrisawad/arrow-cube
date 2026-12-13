@@ -1,4 +1,4 @@
-export function setupInstall(button, { production = import.meta.env?.PROD === true } = {}) {
+export function setupInstall(button, { production = import.meta.env?.PROD === true, initialBoardReady } = {}) {
   const get = id => document.getElementById(id);
   const dialog = get('install-dialog');
   const confirm = get('install-confirm');
@@ -24,6 +24,12 @@ export function setupInstall(button, { production = import.meta.env?.PROD === tr
   let visit = 0;
   let timer;
   let ready = false;
+  // A restored win or loss owns the first interaction, even on a slow board.
+  let boardReady = !initialBoardReady;
+  initialBoardReady?.then(() => {
+    boardReady = true;
+    if (!controller.signal.aborted) offerInstall();
+  });
   let offered = false;
   let pending = false;
   let deferredPrompt = null;
@@ -92,7 +98,7 @@ export function setupInstall(button, { production = import.meta.env?.PROD === tr
   }
 
   function offerInstall() {
-    if (!ready || offered || installed || document.visibilityState === 'hidden') return;
+    if (!boardReady || !ready || offered || installed || document.visibilityState === 'hidden') return;
     if (document.querySelector('dialog[open], dialog:is(:popover-open)')) {
       // Another game dialog already owns this visit's entry interaction.
       offered = true;

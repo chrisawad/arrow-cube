@@ -3,12 +3,16 @@ import { orientArrow } from './arrow-orientation.js';
 
 export const edgeKey = (a, b) => a < b ? `${a}:${b}` : `${b}:${a}`;
 export const surfaceCellKey = (cell, size) => cell.face * size * size + cell.y * size + cell.x;
+export const directionIndex = direction => direction.x < 0 ? 0 : direction.x > 0 ? 1 : direction.y < 0 ? 2 : 3;
 const topologies = new WeakMap();
 
 export const redirectorDirection = (marker, flipped = marker.flipped) => marker.flipping && flipped
   ? { x: -marker.direction.x || 0, y: -marker.direction.y || 0 } : { ...marker.direction };
-export const redirectorStateKey = puzzle => (puzzle.redirectors || []).filter(marker => marker.flipping)
-  .map(marker => marker.flipped ? '1' : '0').join('');
+export function redirectorStateKey(puzzle) {
+  let key = '';
+  for (const marker of topology(puzzle).switching) key += marker.flipped ? '1' : '0';
+  return key;
+}
 export const flippedRedirectorIds = puzzle => (puzzle.redirectors || [])
   .filter(marker => marker.flipping && marker.flipped).map(marker => marker.id);
 
@@ -19,10 +23,11 @@ export function restoreRedirectors(puzzle, ids = []) {
 
 /** Commit only a successful departure. Route previews never change the board. */
 export function applyRedirectorFlips(puzzle, route) {
-  const markers = new Map((puzzle.redirectors || []).map(marker => [marker.id, marker]));
-  for (const event of route.flips || []) {
-    const marker = markers.get(event.id);
-    if (marker?.flipping) marker.flipped = !marker.flipped;
+  if (!route.flips?.length) return;
+  const { switching } = topology(puzzle);
+  for (const event of route.flips) {
+    const marker = switching.find(item => item.id === event.id);
+    if (marker) marker.flipped = !marker.flipped;
   }
 }
 
@@ -31,6 +36,7 @@ function topology(puzzle) {
   if (!result) {
     const size = getGridSize(puzzle);
     result = { wraps: new Set((puzzle.wrapEdges || []).map(([a, b]) => edgeKey(a, b))),
+      switching: (puzzle.redirectors || []).filter(marker => marker.flipping),
       redirects: new Map((puzzle.redirectors || []).map(marker => [surfaceCellKey(marker, size), marker])) };
     topologies.set(puzzle, result);
   }
@@ -54,35 +60,48 @@ export function cubeEdges() {
  * Loop detection includes the marker states; previews never mutate them.
  */
 export function traceExitRoute(puzzle, arrow, reverse = false) {
-  const size = getGridSize(puzzle), moving = orientArrow(arrow, size, reverse);
-  const { wraps, redirects } = topology(puzzle), visited = new Set();
+  return traceRoute(puzzle, orientArrow(arrow, getGridSize(puzzle), reverse));
+}
+
+/** Certification visits cell keys directly, without building animation nodes. */
+export function traceRoute(puzzle, moving, { onStep, includeNodes = true } = {}) {
+  const size = getGridSize(puzzle);
+  const { wraps, redirects, switching } = topology(puzzle);
   const head = moving.cells.at(-1);
   let cell = { ...head, face: head.face ?? moving.face }, direction = { ...moving.direction }, step = 0;
   const nodes = [], transitions = [], turns = [], flips = [];
-  const switching = (puzzle.redirectors || []).filter(marker => marker.flipping);
-  const flipped = new Set(switching.filter(marker => marker.flipped).map(marker => marker.id));
+  const flipped = new Set();
+  for (const marker of switching) if (marker.flipped) flipped.add(marker.id);
+  let visited = new Set(), visitedByFlips;
   const result = (loop, exit, distance = step) => ({ nodes, transitions, turns, flips, distance, loop, exit });
   while (true) {
-    const state = `${surfaceCellKey(cell, size)}:${direction.x},${direction.y}:${switching.map(marker => flipped.has(marker.id) ? '1' : '0').join('')}`;
-    if (visited.has(state)) {
-      nodes.push({ ...cell, step, incoming: { ...direction }, direction: { ...direction } });
-      return result(true, null);
-    }
+    // Four possible incoming directions per cell, with a separate set for
+    // each switch configuration actually visited during this move.
+    const key = surfaceCellKey(cell, size);
+    const state = key * 4 + directionIndex(direction);
+    const loop = visited.has(state);
     visited.add(state);
-    const marker = redirects.get(surfaceCellKey(cell, size));
+    const marker = redirects.get(key);
     const incoming = direction;
-    if (marker) {
+    if (marker && !loop) {
       direction = redirectorDirection(marker, flipped.has(marker.id));
       if (direction.x !== incoming.x || direction.y !== incoming.y) {
         turns.push({ id: marker.id, at: step, from: incoming, to: direction, cell: { ...cell } });
       }
       if (marker.flipping) {
+        visitedByFlips ??= new Map([[redirectorStateKey(puzzle), visited]]);
         const next = !flipped.has(marker.id);
         if (next) flipped.add(marker.id); else flipped.delete(marker.id);
         flips.push({ id: marker.id, at: step, face: marker.face, flipped: next });
+        const signature = switching.map(item => flipped.has(item.id) ? '1' : '0').join('');
+        if (!visitedByFlips.has(signature)) visitedByFlips.set(signature, new Set());
+        visited = visitedByFlips.get(signature);
       }
     }
-    nodes.push({ ...cell, step, incoming: { ...incoming }, direction: { ...direction } });
+    const node = includeNodes ? { ...cell, step, incoming: { ...incoming }, direction: { ...direction } } : null;
+    if (node) nodes.push(node);
+    if (step) onStep?.(key, step, node);
+    if (loop) return result(true, null);
     const x = cell.x + direction.x, y = cell.y + direction.y;
     if (x < 0 || y < 0 || x >= size || y >= size) {
       const next = neighbor(cell, direction, size), key = edgeKey(cell.face, next.cell.face);

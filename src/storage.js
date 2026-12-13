@@ -40,18 +40,28 @@ export function normalizeProgress(value) {
     crashes: normalizeCrashes(value.crashes), resets: restoreResets(value), theme: normalizeTheme(value.theme), themeVersion: THEME_VERSION };
 }
 
-export function loadProgress() {
+function parseSave(raw) {
   try {
-    const raw = globalThis.localStorage.getItem(STORAGE_KEY);
     if (!raw || raw.length > 1000000) return null;
     const value = JSON.parse(raw);
     if (value.version !== VERSION) return null;
     const progress = normalizeProgress(value);
+    if (!progress) return null;
     // Upgrade previous edge defaults once using the version that supplied them.
     const oldDefault = value.themeVersion === undefined ? '#ffff00' : value.themeVersion === 1 ? '#b000a7' : null;
-    if (progress && progress.theme.edge === oldDefault) progress.theme.edge = DEFAULT_THEME.edge;
-    return progress;
+    if (progress.theme.edge === oldDefault) progress.theme.edge = DEFAULT_THEME.edge;
+    const revision = Number.isSafeInteger(value.revision) && value.revision >= 0 ? value.revision : 0;
+    return { progress, revision };
   } catch { return null; }
+}
+
+function readSave() {
+  return globalThis.localStorage.getItem(STORAGE_KEY) ?? null;
+}
+
+export function loadProgress() {
+  try { return parseSave(readSave())?.progress ?? null; }
+  catch { return null; }
 }
 
 export function saveProgress(value) {
@@ -61,4 +71,53 @@ export function saveProgress(value) {
     globalThis.localStorage.setItem(STORAGE_KEY, JSON.stringify(normalized));
     return true;
   } catch { return false; }
+}
+
+/** One store per game window. Only load() can adopt another window's changes. */
+export function createProgressStore() {
+  let baseline;
+
+  function load() {
+    let raw = null;
+    try { raw = readSave(); } catch { /* Play without storage. */ }
+    const { progress = null, revision = 0 } = parseSave(raw) ?? {};
+    baseline = { raw, revision, content: JSON.stringify(progress) };
+    return progress;
+  }
+
+  function hasChanged() {
+    try { return !!baseline && readSave() !== baseline.raw; }
+    catch { return false; }
+  }
+
+  async function save(value) {
+    // Snapshot mutable arrays, theme and resources before waiting for the lock.
+    const progress = normalizeProgress(value);
+    const loaded = baseline;
+    if (!progress || !loaded) return 'unavailable';
+
+    function commit() {
+      try {
+        // Exact comparison also catches legacy writers and storage clears.
+        // A reload invalidates queued writes from the previous board.
+        if (loaded !== baseline || readSave() !== loaded.raw) return 'conflict';
+        const content = JSON.stringify(progress);
+        if (content === loaded.content) return 'saved';
+        const revision = loaded.revision + 1;
+        const raw = JSON.stringify({ ...progress, revision });
+        globalThis.localStorage.setItem(STORAGE_KEY, raw);
+        Object.assign(loaded, { raw, revision, content });
+        return 'saved';
+      } catch { return 'unavailable'; }
+    }
+
+    try {
+      const locks = globalThis.navigator?.locks;
+      if (locks?.request) return await locks.request(STORAGE_KEY, commit);
+    } catch { /* Some embedded browsers deny Web Locks. */ }
+    // HTTP LAN previews also lack Web Locks. Still check for stale data.
+    return commit();
+  }
+
+  return { load, hasChanged, save };
 }

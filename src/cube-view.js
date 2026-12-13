@@ -1,9 +1,10 @@
 import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
-import { arrowShape, arrowFragments, arrowHead, findArrowCollision, bumpTimings, sampleBumpMotion } from './arrow-motion.js';
+import { arrowShape, arrowFragments, arrowHead, usesExitRoute, findArrowCollision, bumpTimings, sampleBumpMotion } from './arrow-motion.js';
 import { FACE_BASIS, getGridSize, cellToWorld, seamPoint } from './cube-surface.js';
 import { orientArrow, reverseAtProgress } from './arrow-orientation.js';
-import { traceExitRoute, redirectorDirection, flippedRedirectorIds } from './routing.js';
+import { getArrowMove } from './engine.js';
+import { redirectorDirection, flippedRedirectorIds } from './routing.js';
 import { yellowEdgeGeometries, YELLOW_EDGE_EXTENT } from './yellow-edges.js';
 import { DEFAULT_THEME, normalizeTheme, hexToRgb } from './theme.js';
 
@@ -19,6 +20,7 @@ for (const x of [-1.024, 1.024]) for (const y of [-1.024, 1.024]) for (const z o
   INITIAL_CORNERS.push(new THREE.Vector3(x, y, z).applyQuaternion(INITIAL));
 }
 const COLOR_START = 0.45, COLOR_END = 0.55;
+const FACE_COLORS = ['ink', 'end1', 'end2', 'fixed', 'flip', 'crash', 'hint'];
 const clamp = (value, low, high) => Math.max(low, Math.min(high, value));
 
 function distanceToSegment(p, a, b) {
@@ -175,15 +177,43 @@ export function sampleSurfaceTrack(track, s) {
     direction: b.point.clone().sub(a.point).normalize(), s };
 }
 
-function ribbonGeometry(track, distance, shape) {
+const CAP_SEGMENTS = 12;
+const CAP_RING = Array.from({ length: CAP_SEGMENTS + 1 }, (_, i) => {
+  const angle = i * Math.PI * 2 / CAP_SEGMENTS;
+  return { x: Math.cos(angle), y: Math.sin(angle) };
+});
+
+function createRibbonGeometry(track, shape) {
+  // One cell and at most two coincident seam nodes per step, plus the two
+  // sampled ends. Bound storage by the moving line, even on a long exit route.
+  const points = Math.min(track.nodes.length, Math.ceil(track.length) * 3) + 2;
+  // Heads span less than one cell, split at most once at a center and a seam.
+  const headSections = (track.bidirectional ? 2 : 1) * 3;
+  const vertices = points * CAP_SEGMENTS * 3 + (points - 1 + headSections) * 6;
+  const geometry = new THREE.BufferGeometry();
+  for (const [name, size] of [['position', 3], ['normal', 3], ['pathProgress', 1]]) {
+    const attribute = new THREE.BufferAttribute(new Float32Array(vertices * size), size);
+    geometry.setAttribute(name, attribute.setUsage(THREE.DynamicDrawUsage));
+  }
+  geometry.boundingSphere = new THREE.Sphere();
+  updateRibbonGeometry(geometry, track, 0, shape);
+  return geometry;
+}
+
+function updateRibbonGeometry(geometry, track, distance, shape) {
   const start = track.head + distance - track.length, end = track.head + distance;
   const points = [sampleSurfaceTrack(track, start), ...track.nodes.filter(node => node.s > start && node.s < end), sampleSurfaceTrack(track, end)];
-  const positions = [], normals = [], progress = [];
-  const triangle = (a, b, c, normal, coordinates) => {
-    for (const [i, p] of [a, b, c].entries()) {
-      positions.push(p.x, p.y, p.z); normals.push(normal.x, normal.y, normal.z);
-      progress.push(clamp((coordinates[i] - start) / track.length, 0, 1));
-    }
+  const { position, normal, pathProgress } = geometry.attributes;
+  let count = 0;
+  const vertex = (point, face, s) => {
+    position.setXYZ(count, point.x, point.y, point.z);
+    normal.setXYZ(count, face.x, face.y, face.z);
+    pathProgress.setX(count, clamp((s - start) / track.length, 0, 1));
+    count++;
+  };
+  const quad = (a1, a2, b1, b2, face, from, to) => {
+    vertex(a1, face, from); vertex(a2, face, from); vertex(b1, face, to);
+    vertex(a2, face, from); vertex(b2, face, to); vertex(b1, face, to);
   };
   const radius = shape.radius * track.unit;
   for (let i = 1; i < points.length; i++) {
@@ -192,13 +222,19 @@ function ribbonGeometry(track, distance, shape) {
     const side = a.normal.clone().cross(tangent.normalize()).multiplyScalar(radius);
     const a1 = a.point.clone().add(side), a2 = a.point.clone().sub(side);
     const b1 = b.point.clone().add(side), b2 = b.point.clone().sub(side);
-    triangle(a1, a2, b1, a.normal, [a.s, a.s, b.s]); triangle(a2, b2, b1, a.normal, [a.s, b.s, b.s]);
+    quad(a1, a2, b1, b2, a.normal, a.s, b.s);
   }
+  const rim = new THREE.Vector3();
   for (const node of points) {
     const reference = Math.abs(node.normal.y) < 0.9 ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(1, 0, 0);
     const u = node.normal.clone().cross(reference).normalize(), v = node.normal.clone().cross(u);
-    const around = angle => node.point.clone().addScaledVector(u, Math.cos(angle) * radius).addScaledVector(v, Math.sin(angle) * radius);
-    for (let i = 0; i < 12; i++) triangle(node.point, around(i * Math.PI / 6), around((i + 1) * Math.PI / 6), node.normal, [node.s, node.s, node.s]);
+    rim.copy(node.point).addScaledVector(u, radius);
+    for (let i = 1; i <= CAP_SEGMENTS; i++) {
+      vertex(node.point, node.normal, node.s);
+      vertex(rim, node.normal, node.s);
+      rim.copy(node.point).addScaledVector(u, CAP_RING[i].x * radius).addScaledVector(v, CAP_RING[i].y * radius);
+      vertex(rim, node.normal, node.s);
+    }
   }
   function headAt(center, sign) {
     const first = center - sign * shape.base, last = center + sign * shape.tip;
@@ -211,18 +247,20 @@ function ribbonGeometry(track, distance, shape) {
       const width = s => shape.wing * (shape.tip - sign * (s - center)) / (shape.tip + shape.base) * track.unit;
       const a1 = a.clone().addScaledVector(side, width(from)), a2 = a.clone().addScaledVector(side, -width(from));
       const b1 = b.clone().addScaledVector(side, width(to)), b2 = b.clone().addScaledVector(side, -width(to));
-      triangle(a1, a2, b1, frame.normal, [center, center, center]);
-      triangle(a2, b2, b1, frame.normal, [center, center, center]);
+      quad(a1, a2, b1, b2, frame.normal, center, center);
     }
   }
   headAt(end, 1);
   if (track.bidirectional) headAt(start, -1);
-  const geometry = new THREE.BufferGeometry();
-  geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-  geometry.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
-  geometry.setAttribute('pathProgress', new THREE.Float32BufferAttribute(progress, 1));
-  geometry.computeBoundingSphere();
-  return geometry;
+  geometry.setDrawRange(0, count);
+  for (const attribute of [position, normal, pathProgress]) {
+    attribute.clearUpdateRanges();
+    attribute.addUpdateRange(0, count * attribute.itemSize);
+    attribute.needsUpdate = true;
+  }
+  // computeBoundingSphere would scan every vertex including stale, unused data.
+  geometry.boundingSphere.setFromPoints(points.map(node => node.point));
+  geometry.boundingSphere.radius += (shape.tip + shape.wing) * track.unit;
 }
 
 function flyingMaterial(theme, blocked, arrow, reverse = false) {
@@ -338,6 +376,7 @@ export class CubeView {
   }
 
   setTheme(value) {
+    const previous = this.theme ?? DEFAULT_THEME;
     this.theme = normalizeTheme(value);
     this.body?.material.color.set(this.theme.background);
     this.edgeFrame?.material.color.set(this.theme.ghost);
@@ -353,7 +392,8 @@ export class CubeView {
       material.uniforms.headInk.value.set(reverse ? this.theme.end1 : this.theme.end2);
       material.uniforms.ghostInk.value.set(this.theme.ghost);
     }
-    this.drawFaces();
+    // Background, edges and ghost arrows are colored by materials alone.
+    if (FACE_COLORS.some(key => previous[key] !== this.theme[key])) this.drawFaces();
     this.schedule();
   }
 
@@ -521,20 +561,28 @@ export class CubeView {
 
   highlight(id, type = 'hint', reverse = false) {
     clearTimeout(this.highlightTimer);
+    const previous = this.highlighted;
     this.highlighted = { id, type, reverse };
-    this.drawFaces();
+    if (previous?.id !== id || previous.type !== type || previous.reverse !== reverse) {
+      this.drawArrowFaces(this.arrowById.get(previous?.id), this.arrowById.get(id));
+    }
     if (type === 'blocked') this.highlightTimer = setTimeout(() => this.clearHighlight(), 650);
   }
 
   clearHighlight() {
     clearTimeout(this.highlightTimer);
-    if (this.disposed) return;
+    if (this.disposed || !this.highlighted) return;
+    const previous = this.arrowById.get(this.highlighted.id);
     this.highlighted = null;
-    this.drawFaces();
+    this.drawArrowFaces(previous);
   }
 
-  drawArrowFaces(arrow) {
-    for (const face of new Set(arrow.cells.map(cell => cell.face ?? arrow.face))) this.drawFaces(face);
+  drawArrowFaces(...arrows) {
+    const faces = new Set();
+    for (const arrow of arrows) {
+      if (arrow) for (const cell of arrow.cells) faces.add(cell.face ?? arrow.face);
+    }
+    for (const face of faces) this.drawFaces(face);
   }
 
   animateRedirectors(animation, distance) {
@@ -551,16 +599,16 @@ export class CubeView {
     for (const face of faces) this.drawFaces(face);
   }
 
-  removeArrow(id, { reverse = false } = {}) {
+  removeArrow(id, { move, reverse = move?.reverse ?? false } = {}) {
     const original = this.arrowById?.get(id);
     if (this.disposed || !original || this.removed.has(id) || (reverse && !original.bidirectional)) return Promise.resolve(false);
     if (this.animations.has(id)) return this.animations.get(id).promise;
-    const arrow = orientArrow(original, getGridSize(this.puzzle), reverse);
-    const routed = Boolean(this.puzzle.generatorVersion >= 11 || this.puzzle.wrapEdges?.length || this.puzzle.redirectors?.length || arrow.bidirectional);
-    const route = routed ? traceExitRoute(this.puzzle, original, reverse) : null;
+    const routed = usesExitRoute(this.puzzle, original);
+    if (routed) move ??= getArrowMove(this.puzzle, id, this.removed, reverse);
+    const arrow = move?.arrow ?? original, route = routed ? move.route : null;
     const shape = arrowShape(this.puzzle), track = surfaceTrack(arrow, this.puzzle, route);
     const material = flyingMaterial(this.theme ?? DEFAULT_THEME, this.blocked.has(id), arrow, reverse);
-    const mesh = new THREE.Mesh(ribbonGeometry(track, 0, shape), material);
+    const mesh = new THREE.Mesh(createRibbonGeometry(track, shape), material);
     mesh.renderOrder = 5;
     this.cube.add(mesh);
     let resolve;
@@ -578,19 +626,19 @@ export class CubeView {
     return promise;
   }
 
-  bumpArrow(id, { onImpact = () => {}, reverse = false } = {}) {
+  bumpArrow(id, { onImpact = () => {}, move, reverse = move?.reverse ?? false } = {}) {
     const original = this.arrowById?.get(id);
     if (this.disposed || !original || this.removed.has(id) || (reverse && !original.bidirectional)) return Promise.resolve(false);
     if (this.animations.has(id)) return this.animations.get(id).promise;
-    const collision = findArrowCollision(this.puzzle, original, this.removed, reverse);
+    const routed = usesExitRoute(this.puzzle, original);
+    if (routed) move ??= getArrowMove(this.puzzle, id, this.removed, reverse);
+    const collision = findArrowCollision(this.puzzle, original, this.removed, reverse, { move, arrowById: this.arrowById });
     if (!collision) return Promise.resolve(false);
     if (this.highlighted?.id === id) { this.highlighted = null; clearTimeout(this.highlightTimer); }
-    const arrow = orientArrow(original, getGridSize(this.puzzle), reverse);
-    const routed = Boolean(this.puzzle.generatorVersion >= 11 || this.puzzle.wrapEdges?.length || this.puzzle.redirectors?.length || arrow.bidirectional);
-    const route = routed ? traceExitRoute(this.puzzle, original, reverse) : null;
+    const arrow = move?.arrow ?? original, route = routed ? move.route : null;
     const shape = arrowShape(this.puzzle), track = surfaceTrack(arrow, this.puzzle, route);
     const material = flyingMaterial(this.theme ?? DEFAULT_THEME, this.blocked.has(id), arrow, reverse);
-    const mesh = new THREE.Mesh(ribbonGeometry(track, 0, shape), material);
+    const mesh = new THREE.Mesh(createRibbonGeometry(track, shape), material);
     mesh.renderOrder = 5;
     this.cube.add(mesh);
     let resolve;
@@ -788,9 +836,8 @@ export class CubeView {
         // order. Reduced motion changes them at impact and restores at completion.
         this.animateRedirectors(animation, state.complete ? -Infinity : animation.reducedMotion
           ? (state.impacted ? animation.distance : -Infinity) : state.distance);
-        if (state.distance !== animation.lastDistance) {
-          animation.mesh.geometry.dispose();
-          animation.mesh.geometry = ribbonGeometry(animation.track, state.distance, animation.shape);
+        if (!state.complete && state.distance !== animation.lastDistance) {
+          updateRibbonGeometry(animation.mesh.geometry, animation.track, state.distance, animation.shape);
           animation.lastDistance = state.distance;
         }
         const theme = this.theme ?? DEFAULT_THEME;
@@ -815,9 +862,8 @@ export class CubeView {
       const t = clamp((time - animation.start) / animation.duration, 0, 1);
       const distance = animation.reducedMotion ? 0 : animation.travel * t * t;
       this.animateRedirectors(animation, animation.reducedMotion ? (t === 1 ? Infinity : -Infinity) : distance);
-      if (!animation.reducedMotion) {
-        animation.mesh.geometry.dispose();
-        animation.mesh.geometry = ribbonGeometry(animation.track, distance, animation.shape);
+      if (!animation.reducedMotion && t > 0 && t < 1) {
+        updateRibbonGeometry(animation.mesh.geometry, animation.track, distance, animation.shape);
       }
       // Keep the whole arrow solid until its tail clears the edge. Only the
       // airborne portion fades, so long paths never dissolve while still on the board.

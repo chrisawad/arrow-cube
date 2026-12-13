@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { loadProgress, saveProgress, normalizeProgress, STORAGE_KEY } from '../src/storage.js';
+import { createProgressStore, loadProgress, saveProgress, normalizeProgress, STORAGE_KEY } from '../src/storage.js';
 import { DEFAULT_THEME, THEME_VERSION } from '../src/theme.js';
 
-const valid = () => ({ generatorVersion: 13, flippedRedirectors: [], size: 5, seed: 123456, removed: ['0-1', 3], blocked: [], moves: 2, sound: false, winVoice: false, bestSize: 8, motion: 'auto', crashes: 0, resets: { count: 6, nextAt: null }, themeVersion: THEME_VERSION, theme: { ...DEFAULT_THEME } });
+const valid = () => ({ generatorVersion: 13, flippedRedirectors: [], size: 5, seed: 123456, removed: ['0-1', 3], blocked: [], moves: 2, sound: false, winVoice: false, bestSize: 8, motion: 'auto', crashes: 0, resets: { count: 8, nextAt: null }, themeVersion: THEME_VERSION, theme: { ...DEFAULT_THEME } });
 test('progress round trips the puzzle seed, removed paths, dimension, and settings', () => {
   const values = new Map();
   globalThis.localStorage = { getItem: key => values.get(key), setItem: (key, value) => values.set(key, value) };
@@ -54,9 +54,9 @@ test('legacy saves retain their original generator, seed, dimension, and removed
   let stored = JSON.stringify(legacy);
   globalThis.localStorage = { getItem: () => stored, setItem: (_key, value) => { stored = value; } };
   const restored = loadProgress();
-  assert.deepEqual(restored, { ...legacy, winVoice: false, generatorVersion: 1, blocked: [], flippedRedirectors: [], motion: 'full', crashes: 0, resets: { count: 6, nextAt: null }, themeVersion: THEME_VERSION, theme: { ...DEFAULT_THEME } });
+  assert.deepEqual(restored, { ...legacy, winVoice: false, generatorVersion: 1, blocked: [], flippedRedirectors: [], motion: 'full', crashes: 0, resets: { count: 8, nextAt: null }, themeVersion: THEME_VERSION, theme: { ...DEFAULT_THEME } });
   assert.equal(saveProgress(restored), true);
-  assert.deepEqual(JSON.parse(stored), { ...legacy, winVoice: false, generatorVersion: 1, blocked: [], flippedRedirectors: [], motion: 'full', crashes: 0, resets: { count: 6, nextAt: null }, themeVersion: THEME_VERSION, theme: { ...DEFAULT_THEME } });
+  assert.deepEqual(JSON.parse(stored), { ...legacy, winVoice: false, generatorVersion: 1, blocked: [], flippedRedirectors: [], motion: 'full', crashes: 0, resets: { count: 8, nextAt: null }, themeVersion: THEME_VERSION, theme: { ...DEFAULT_THEME } });
 });
 test('current generator version round trips without changing the existing storage schema or key', () => {
   let stored;
@@ -156,12 +156,12 @@ test('loss and recovery deadlines round trip and restore earned resets without c
   assert.deepEqual(restored.removed, progress.removed);
 });
 
-test('old life and sixth-crash saves migrate to six resets and zero hearts on the same board', () => {
+test('old life and sixth-crash saves migrate to eight resets and zero hearts on the same board', () => {
   const progress = { ...valid(), crashes: 6, lives: { count: 4, nextAt: null } };
   delete progress.resets;
   const restored = normalizeProgress(progress);
   assert.equal(restored.crashes, 5);
-  assert.deepEqual(restored.resets, { count: 6, nextAt: null });
+  assert.deepEqual(restored.resets, { count: 8, nextAt: null });
   assert.equal(restored.seed, progress.seed);
   assert.deepEqual(restored.removed, progress.removed);
   assert.equal(restored.lives, undefined, 'do not retain two competing resource balances');
@@ -184,4 +184,118 @@ test('each former slide-edge default upgrades once while chosen colors survive',
     stored = JSON.stringify({ version: 1, ...valid(), themeVersion: 1, theme: { ...DEFAULT_THEME, edge } });
     assert.equal(loadProgress().theme.edge, edge);
   }
+});
+
+function sharedStorage(t, initial = null, locks = undefined) {
+  const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const originalStorage = globalThis.localStorage;
+  const writes = [];
+  let raw = initial && JSON.stringify(initial);
+  globalThis.localStorage = {
+    getItem: key => key === STORAGE_KEY ? raw : null,
+    setItem(key, value) {
+      assert.equal(key, STORAGE_KEY);
+      raw = value;
+      writes.push(JSON.parse(value));
+    },
+    clear() { raw = null; },
+  };
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { locks } });
+  t.after(() => {
+    globalThis.localStorage = originalStorage;
+    if (originalNavigator) Object.defineProperty(globalThis, 'navigator', originalNavigator);
+    else delete globalThis.navigator;
+  });
+  return writes;
+}
+
+test('without Web Locks, opening a legacy save never invalidates another tab or rewrites its progress', async t => {
+  const legacy = { version: 1, size: 12, seed: 48617, removed: [0, 5], moves: 2, sound: true, bestSize: 18 };
+  const writes = sharedStorage(t, legacy);
+  const first = createProgressStore(), second = createProgressStore();
+  const current = first.load(), stale = second.load();
+  assert.deepEqual(current, loadProgress());
+  assert.equal(await first.save(current), 'saved');
+  assert.equal(await second.save(stale), 'saved');
+  assert.equal(writes.length, 0);
+
+  current.removed.push(23);
+  current.moves++;
+  assert.equal(await first.save(current), 'saved');
+  assert.equal(first.hasChanged(), false);
+  assert.equal(second.hasChanged(), true);
+  assert.equal(await second.save(stale), 'conflict');
+  assert.equal(await second.save({ ...stale, sound: false }), 'conflict');
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].revision, 1);
+  assert.deepEqual(second.load(), current);
+  assert.equal(second.hasChanged(), false);
+  assert.equal(await second.save({ ...current, sound: false }), 'saved');
+  assert.deepEqual(loadProgress(), { ...current, sound: false });
+  assert.equal(writes[1].revision, 2);
+});
+
+test('exclusive save requests serialize concurrent moves, capture mutable input and invalidate old queued writes', async t => {
+  let queue = Promise.resolve();
+  const keys = [];
+  const writes = sharedStorage(t, null, {
+    request(key, commit) {
+      keys.push(key);
+      queue = queue.then(commit);
+      return queue;
+    },
+  });
+  const first = createProgressStore(), second = createProgressStore();
+  assert.equal(first.load(), null);
+  assert.equal(second.load(), null);
+  const move = valid();
+  const opening = first.save(move);
+  const competing = second.save({ ...valid(), seed: 999 });
+  move.removed.push(4);
+  move.moves++;
+  const followUp = first.save(move);
+  assert.equal(writes.length, 0, 'no writes until the browser grants the lock');
+  assert.deepEqual(await Promise.all([opening, competing, followUp]), ['saved', 'conflict', 'saved']);
+  assert.deepEqual(keys, [STORAGE_KEY, STORAGE_KEY, STORAGE_KEY]);
+  assert.deepEqual(writes.map(row => row.removed), [valid().removed, move.removed]);
+  assert.deepEqual(loadProgress(), { version: 1, ...move });
+
+  const pending = first.save(valid());
+  first.load();
+  assert.equal(await pending, 'conflict');
+  assert.equal(writes.length, 2);
+});
+
+test('revisions detect a change back to the same board, and a stale tab cannot resurrect a cleared save', async t => {
+  sharedStorage(t, { version: 1, revision: 7, ...valid() });
+  const first = createProgressStore(), second = createProgressStore();
+  const original = first.load();
+  second.load();
+  assert.equal(await first.save({ ...original, seed: 42 }), 'saved');
+  assert.equal(await first.save(original), 'saved');
+  assert.equal(second.hasChanged(), true);
+  assert.equal(await second.save({ ...original, moves: 3 }), 'conflict');
+  globalThis.localStorage.clear();
+  assert.equal(first.hasChanged(), true);
+  assert.equal(await first.save(original), 'conflict');
+  assert.equal(loadProgress(), null);
+});
+
+test('denied locks fall back to revision checks, failed saves can retry, and denied storage leaves play available', async t => {
+  const writes = sharedStorage(t, null, { request: async () => { throw new Error('denied'); } });
+  const store = createProgressStore();
+  assert.equal(store.load(), null);
+  const storage = globalThis.localStorage;
+  globalThis.localStorage = { ...storage, setItem() { throw new Error('quota'); } };
+  assert.equal(await store.save(valid()), 'unavailable');
+  globalThis.localStorage = storage;
+  assert.equal(await store.save(valid()), 'saved');
+  assert.equal(writes[0].revision, 1);
+  globalThis.localStorage = { getItem() { throw new Error('denied'); } };
+  assert.equal(store.load(), null);
+  assert.equal(store.hasChanged(), false);
+  assert.equal(await store.save(valid()), 'unavailable');
+  globalThis.localStorage = storage;
+  assert.equal(await store.save({ ...valid(), moves: 0 }), 'conflict');
+  assert.equal(writes.length, 1);
 });
